@@ -66,6 +66,8 @@ struct RenderResult {
 
 using ProgressFn = std::function<void(int)>;
 
+inline constexpr int k_serve_preview_max_frames = 8;
+
 struct PreviewFrame {
   std::shared_ptr<const std::string> png;
   int step = 0;

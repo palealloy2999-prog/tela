@@ -22,7 +22,7 @@ inline constexpr int k_serve_preview_max_edge = 512;
 class ServePreviewCapture {
  public:
   explicit ServePreviewCapture(PreviewFn on_preview, int max_edge = k_serve_preview_max_edge,
-                               const tela_engine* engine = nullptr);
+                               const tela_engine* engine = nullptr, int preview_frames = 1);
   ~ServePreviewCapture() noexcept;
   ServePreviewCapture(const ServePreviewCapture&) = delete;
   ServePreviewCapture& operator=(const ServePreviewCapture&) = delete;
@@ -57,6 +57,7 @@ class ServePreviewCapture {
     std::vector<std::uint8_t> rgb_buf;
     gpu::Event dma_done;
     bool dma_pending = false;
+    cudaStream_t unfenced_stream = nullptr;
     int device = -1;
 
     ~SlotBuf() noexcept;
@@ -77,7 +78,8 @@ class ServePreviewCapture {
 
   PreviewFn on_preview_;
   const tela_engine* engine_;
-  int max_edge_ = k_serve_preview_max_edge;
+  int max_edge_;
+  int preview_frames_;
   int device_ = -1;
   bool prepared_device_ = false;
   std::size_t prepared_latent_floats_ = 0;

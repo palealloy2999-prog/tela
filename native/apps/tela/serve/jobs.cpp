@@ -85,9 +85,9 @@ nlohmann::json format_video_job(const VideoRecord& rec, bool force_cancelled = f
   };
   if (!rec.shots.empty()) j["shots_count"] = rec.shots.size();
   j["preview_available"] = (rec.preview.png != nullptr);
-  if (rec.preview.png) {
+  if (rec.preview.png) j["preview_seq"] = rec.preview.seq;
+  if (rec.preview.png && rec.spec.preview_frames > 1) {
     const auto& p = rec.preview;
-    j["preview_seq"] = p.seq;
     j["preview"] = {{"available", true}, {"revision", p.seq}, {"frame_count", p.frame_count},
                     {"frame_width", p.width}, {"frame_height", p.height}, {"fps", p.fps},
                     {"step", p.step + 1}, {"steps", p.steps}, {"source", p.neural ? "vae" : "linear"}};

@@ -918,6 +918,10 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
     } else if (norm == "preview") {
       spec.preview = validate_http_preview(field.content);
       out.has_preview = true;
+    } else if (norm == "preview_frames") {
+      if (!read_integer(field.content, spec.preview_frames) || spec.preview_frames < 1 ||
+          spec.preview_frames > k_serve_preview_max_frames)
+        throw BadRequest("'preview_frames' must be an integer in 1..8", "preview_frames");
     } else if (norm == "size") out.size_val = field.content;
     else if (norm == "width") out.width_val = field.content;
     else if (norm == "height") out.height_val = field.content;
@@ -994,6 +998,10 @@ void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, 
     }
     out.has_preview = true;
     j.erase("preview");
+  }
+  if (j.contains("preview_frames")) {
+    spec.preview_frames = read_json_int_in_range(j["preview_frames"], "preview_frames", 1, k_serve_preview_max_frames);
+    j.erase("preview_frames");
   }
   extract_typed_refs_and_inpaint_mask(j, spec, resolver, out.mask_path, out.mask_suffix);
   extract_json_geometry(j, out.size_val, out.width_val, out.height_val);

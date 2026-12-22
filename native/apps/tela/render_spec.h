@@ -59,6 +59,7 @@ struct RenderSpec {
   engine::VideoEncodeOptions video_encode{};
   VideoEncodeFlags video_flags{};
   int output_compression = -1;
+  int preview_frames = 1;
 };
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };

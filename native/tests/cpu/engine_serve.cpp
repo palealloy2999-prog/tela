@@ -2916,7 +2916,90 @@ void test_serve_multishot_and_cli_parity() {
   server.stop();
 }
 
+// Exercise the real C preview getter without a model or a CUDA render.
+struct PreviewPipeline final : engine::Pipeline {
+  engine::PreviewFramesView view;
+  engine::PreviewFramesView preview_frames() const noexcept override { return view; }
+  engine::ModelSpec spec() const override { return {}; }
+  engine::RenderMeta meta() const override { return {}; }
+  void configure(const engine::Options&, const gpu::Profile&, cudaStream_t, tela_progress_fn, void*) override {}
+  engine::RenderResult render(const tela_inputs&, cudaStream_t, tela_progress_fn, void*) override { return {}; }
+  void free_vram(cudaStream_t) override {}
+  void release_vram(cudaStream_t) noexcept override {}
+};
+
+void test_preview_sampling() {
+  tela_engine stub{};
+  auto pipeline = std::make_unique<PreviewPipeline>();
+  auto& view = pipeline->view;
+  stub.pipeline = std::move(pipeline);
+  const auto capture = [&](const tela_progress_event& ev, int count) {
+    cli::PreviewFrame frame;
+    cli::ServePreviewCapture cap([&](cli::PreviewFrame f) { frame = std::move(f); }, 512, &stub, count);
+    cap.on_event(ev);
+    cap.finish();
+    return frame;
+  };
+  // One distinct RGB pixel per temporal position. Match the PNG bytes against an
+  // explicit sample list, checking both horizontal order and actual strip width.
+  constexpr int T = 6;
+  std::uint8_t rgb[T * 3]{};
+  float z[cli::k_latent_rgb_channels * T]{};
+  for (int t = 0; t < T; ++t) {
+    float pixel[cli::k_latent_rgb_channels]{};
+    pixel[2] = z[2 * T + t] = 0.25f * float(t);
+    cli::project_latent_rgb(pixel, 1, 1, rgb + t * 3);
+  }
+  tela_progress_event ev{};
+  ev.stage = TELA_STAGE_STEP_X0;
+  ev.step = 1, ev.steps = 4;
+  ev.video_t = T, ev.video_h = 1, ev.video_w = 1;
+  ev.width = 1, ev.height = 1;
+  ev.latent_channels = cli::k_latent_rgb_channels;
+  ev.denoised = z;
+  for (bool neural : {false, true}) {
+    if (neural) {
+      view = {rgb, T, 1, 1, 6.f};
+      ev.decoded_w = 1, ev.decoded_h = 1;
+      ev.decoded_rgb = rgb + 3 * (T / 2);
+    }
+    const auto check = [&](int count, std::initializer_list<int> indices) {
+      const auto frame = capture(ev, count);
+      require(frame.png && frame.frame_count == int(indices.size()) && frame.neural == neural &&
+                  frame.width == 1 && frame.height == 1 && frame.step == ev.step && frame.steps == ev.steps,
+              "published frame count, source, size and step match capture");
+      std::vector<std::uint8_t> expected;
+      for (const int t : indices) expected.insert(expected.end(), rgb + 3 * t, rgb + 3 * (t + 1));
+      const auto png = engine::encode_png(expected.data(), frame.frame_count, 1);
+      require(*frame.png == std::string(png.begin(), png.end()), "PNG contains the requested temporal samples");
+    };
+    check(1, {3});
+    check(3, {0, 2, 5});
+    check(8, {0, 1, 2, 3, 4, 5});
+  }
+
+  std::vector<std::uint8_t> wide(8 * 512 * 3);
+  view = {wide.data(), 8, 512, 1, 6.f};
+  ev.decoded_w = 512;
+  ev.decoded_rgb = wide.data() + 4 * 512 * 3;
+  const auto single = capture(ev, 1);
+  const auto strip = capture(ev, 8);
+  require(single.png && single.width == 512 && single.frame_count == 1, "single keeps upstream dimensions");
+  require(strip.png && strip.frame_count == 8 && strip.width == 320 && strip.fps == 6.f,
+          "full strip respects per-frame edge and reports actual fps");
+
+  // A single source exceeds the staging budget before any resize. Reject the
+  // inconsistent dimensions before reading any pixels from the borrowed view.
+  view.width = ev.decoded_w = 8192;
+  view.height = ev.decoded_h = 8192;
+  require(!capture(ev, 8).png, "oversized RGB source skipped before staging");
+  ev.decoded_rgb = nullptr;
+  ev.video_w = ev.video_h = 8192;
+  require(!capture(ev, 8).png, "oversized latent source skipped before staging");
+}
+
 void test_serve_live_preview_lifecycle_and_backpressure() {
+  test_preview_sampling();
   {
     std::mutex cons_mu;
     std::condition_variable cons_cv;
@@ -2936,7 +3019,7 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
             }
           }
         },
-        128);
+        128, nullptr, 3);
 
     constexpr int H = 4, W = 6, T = 3;
     std::vector<float> z_valid(std::size_t(cli::k_latent_rgb_channels) * T * H * W, 0.1f);
@@ -2969,33 +3052,31 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
               "preview worker picked up first frame");
     }
 
-    const auto prod_t0 = std::chrono::steady_clock::now();
-    for (int step = 1; step < 64; ++step) {
-      tela_progress_event ev = start_ev;
-      ev.stage = TELA_STAGE_STEP_X0;
-      ev.step = step, ev.steps = 64;
-      if ((step & 1) == 0) {
-        ev.decoded_rgb = rgb.data();
-        ev.decoded_w = 64, ev.decoded_h = 48;
-      } else {
-        ev.denoised = z_valid.data();
+    auto producer = std::async(std::launch::async, [&] {
+      for (int step = 1; step < 64; ++step) {
+        tela_progress_event ev = start_ev;
+        ev.stage = TELA_STAGE_STEP_X0;
+        ev.step = step, ev.steps = 64;
+        if ((step & 1) == 0) {
+          ev.decoded_rgb = rgb.data();
+          ev.decoded_w = 64, ev.decoded_h = 48;
+        } else {
+          ev.denoised = z_valid.data();
+        }
+        cap.on_event(ev);
       }
-      cap.on_event(ev);
-    }
-    const double prod_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prod_t0).count();
-    require(prod_ms < 500.0 && cap.dropped_count() > 0,
-            "producer never blocked on slow consumer and dropped stale frames (prod_ms=" + std::to_string(prod_ms) +
-                " dropped=" + std::to_string(cap.dropped_count()) + ")");
-
+    });
+    const bool returned = producer.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
     {
       std::lock_guard<std::mutex> lk(cons_mu);
       hold_consumer = false;
     }
     cons_cv.notify_all();
+    producer.get();
     cap.finish();
-
-    require(received.size() >= 2, "worker published first and latest frames");
+    require(returned && cap.dropped_count() > 0, "producer returned before worker release and dropped stale updates");
+    require(received.size() == 2 && received.front().step == 0 && received.back().frame_count == 3,
+            "blocked strip worker publishes only the first and latest updates");
     for (const cli::PreviewFrame& f : received) {
       require(f.png && f.png->size() > 8 && f.png->starts_with("\x89PNG\r\n\x1A\n"), "published valid PNG bytes");
       require(f.width > 0 && f.height > 0 && f.width <= 128 && f.height <= 128, "preview dimensions bounded");
@@ -3012,49 +3093,52 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
   bool published_done = false;
   std::weak_ptr<const std::string> weak_png;
   std::vector<std::string> seen_previews;
+  std::vector<int> seen_counts;
 
   cli::RenderBackend backend;
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
+  backend.cancel = [] {};
   backend.render_with_preview = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress,
                                     const cli::PreviewFn& on_preview) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(gate_mu);
       seen_previews.push_back(spec.preview);
+      seen_counts.push_back(spec.preview_frames);
       in_render = true;
     }
     gate_cv.notify_all();
 
-    if (spec.prompt == "gated-preview") {
+    if (spec.prompt.starts_with("gated-preview")) {
       {
         std::unique_lock<std::mutex> lk(gate_mu);
-        gate_cv.wait(lk, [&] { return allow_publish; });
+        if (!gate_cv.wait_for(lk, std::chrono::seconds(5), [&] { return allow_publish; }))
+          throw std::runtime_error("test preview publication gate timed out");
       }
       if (on_progress) on_progress(40);
-      std::vector<std::uint8_t> rgb(16 * 16 * 3, 200);
-      cli::ServePreviewCapture cap([&](cli::PreviewFrame frame) {
-        {
-          std::lock_guard<std::mutex> lk(gate_mu);
-          weak_png = frame.png;
-          published_done = true;
-        }
-        if (on_preview) on_preview(std::move(frame));
-        gate_cv.notify_all();
-      });
+      std::vector<float> z(cli::k_latent_rgb_channels * 3 * 16 * 16);
+      cli::ServePreviewCapture cap(
+          [&](cli::PreviewFrame frame) {
+            weak_png = frame.png;
+            if (on_preview) on_preview(std::move(frame));
+          },
+          512, nullptr, spec.preview_frames);
       tela_progress_event ev{};
       ev.stage = TELA_STAGE_STEP_X0;
       ev.step = 2, ev.steps = 6;
-      ev.decoded_rgb = rgb.data(), ev.decoded_w = 16, ev.decoded_h = 16;
+      ev.video_t = 3, ev.video_w = 16, ev.video_h = 16;
+      ev.latent_channels = cli::k_latent_rgb_channels;
+      ev.denoised = z.data();
       cap.on_event(ev);
-      {
-        std::unique_lock<std::mutex> lk(gate_mu);
-        gate_cv.wait(lk, [&] { return published_done; });
-      }
       cap.finish();
       {
         std::unique_lock<std::mutex> lk(gate_mu);
-        gate_cv.wait(lk, [&] { return allow_finish; });
+        published_done = true;
+        gate_cv.notify_all();
+        if (!gate_cv.wait_for(lk, std::chrono::seconds(5), [&] { return allow_finish; }))
+          throw std::runtime_error("test preview completion gate timed out");
       }
+      if (spec.prompt == "gated-preview-fail") throw std::runtime_error("simulated preview job failure");
     }
     write_bytes(spec.out, "FAKE_MP4");
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
@@ -3079,6 +3163,21 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
   const auto bad_method = c.Post("/v1/videos/vid_missing/preview", "", "application/json");
   require(bad_method && bad_method->status == 405 && bad_method->get_header_value("Allow") == "GET",
           "POST /preview returns 405 Allow: GET");
+
+  for (const char* value : {"0", "-1", "9", "4294967297", "1.0", "2.5", R"("3")", "true", "null", "[]", "{}"}) {
+    const auto body = std::string(R"({"prompt":"p","preview":"off","preview_frames":)") + value + "}";
+    const auto bad = c.Post("/v1/videos", body, "application/json");
+    require(bad && bad->status == 400 && nlohmann::json::parse(bad->body)["error"]["param"] == "preview_frames",
+            "invalid preview_frames rejected even with preview off: " + body);
+    assert_openai_error_envelope(400, bad->body);
+  }
+  for (const char* value : {"0", "9", "3.5", "3frames"}) {
+    const httplib::UploadFormDataItems fields{{"prompt", "p", {}, {}}, {"preview_frames", value, {}, {}}};
+    const auto bad = c.Post("/v1/videos", fields);
+    require(bad && bad->status == 400 && nlohmann::json::parse(bad->body)["error"]["param"] == "preview_frames",
+            "invalid multipart preview_frames rejected");
+  }
+
 
   const auto r_create = c.Post("/v1/videos", R"({"prompt":"gated-preview","frames":16,"preview":"linear"})",
                                "application/json");
@@ -3106,12 +3205,7 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
   require(st_live && st_live->status == 200 && nlohmann::json::parse(st_live->body)["preview_available"].get<bool>(),
           "GET /v1/videos/:id reports preview_available=true");
 
-  const auto live = nlohmann::json::parse(st_live->body);
-  const auto& preview = live.at("preview");
-  require(preview.at("revision") == live.at("preview_seq") && preview.at("available") == true &&
-              preview.at("step") == 3 && preview.at("steps") == 6 && preview.at("frame_count") == 1,
-          "strip metadata matches the active preview and reports one-based display steps");
-
+  require(!nlohmann::json::parse(st_live->body).contains("preview"), "omitted preview_frames preserves single-PNG metadata");
   const auto p_live = c.Get("/v1/videos/" + vid_id + "/preview");
   require(p_live && p_live->status == 200, "GET /preview while in_progress returns 200");
   require(p_live->get_header_value("Content-Type") == "image/png" &&
@@ -3163,6 +3257,75 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
                 seen_previews[2] == "off" && seen_previews[3] == "vae",
             "remix inherits preview when omitted and overrides cleanly when set");
   }
+  const httplib::UploadFormDataItems fields{{"prompt", "p", {}, {}}, {"preview", "linear", {}, {}},
+                                            {"preview_frames", "8", {}, {}}};
+  const auto multi = c.Post("/v1/videos", fields);
+  require(multi && multi->status == 202, "multipart preview_frames=8 accepted");
+  (void)wait_completed(nlohmann::json::parse(multi->body)["id"].get<std::string>());
+  const auto single = c.Post("/v1/videos", R"({"prompt":"p","preview":true,"preview_frames":1})", "application/json");
+  require(single && single->status == 202, "JSON preview_frames=1 accepted");
+  (void)wait_completed(nlohmann::json::parse(single->body)["id"].get<std::string>());
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    require(seen_counts.size() == 6 && seen_counts[1] == 1 && seen_counts[4] == 8 && seen_counts[5] == 1,
+            "remix defaults to one frame and explicit counts reach their own jobs");
+  }
+
+  for (const std::string mode : {"single", "fail", "cancel"}) {
+    {
+      std::lock_guard<std::mutex> lk(gate_mu);
+      published_done = allow_finish = false;
+    }
+    const nlohmann::json request{{"prompt", "gated-preview-" + mode}, {"frames", 16}, {"preview", "linear"},
+                                 {"preview_frames", mode == "single" ? 1 : 8}};
+    const auto start = c.Post("/v1/videos", request.dump(), "application/json");
+    require(start && start->status == 202, "preview job accepted");
+    const std::string path = "/v1/videos/" + nlohmann::json::parse(start->body).at("id").get<std::string>();
+    {
+      std::unique_lock<std::mutex> lk(gate_mu);
+      require(gate_cv.wait_for(lk, std::chrono::seconds(3), [&] { return published_done; }), "publish gate");
+    }
+    const auto status = c.Get(path);
+    const auto image = c.Get(path + "/preview");
+    require(status && image && image->status == 200, "live preview retrieved");
+    const auto job = nlohmann::json::parse(status->body);
+    require(job.at("preview_seq") == 1 && image->get_header_value("X-Tela-Preview-Seq") == "1" &&
+                image->get_header_value("X-Tela-Preview-Step") == "2", "per-job preview sequence and step");
+    if (mode == "single") {
+      require(!job.contains("preview") && image->body == p_live->body, "explicit one matches default PNG");
+    } else {
+      const auto& preview = job.at("preview");
+      require(preview.at("revision") == job.at("preview_seq") && preview.at("available") == true &&
+                  preview.at("step") == 3 && preview.at("steps") == 6 && preview.at("frame_count") == 3 &&
+                  preview.at("frame_width") == 16 && preview.at("frame_height") == 16 &&
+                  preview.at("source") == "linear" && preview.at("fps") == 0,
+              "short strip metadata matches actual frames and revision");
+    }
+    if (mode == "cancel") {
+      const auto removed = c.Delete(path);
+      require(removed && removed->status == 200 && weak_png.expired(), "delete releases live strip");
+    }
+    {
+      std::lock_guard<std::mutex> lk(gate_mu);
+      allow_finish = true;
+    }
+    gate_cv.notify_all();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (mode != "cancel") {
+      const auto poll = c.Get(path);
+      require(poll && poll->status == 200, "terminal job poll");
+      const auto final_job = nlohmann::json::parse(poll->body);
+      if (final_job.at("status") == (mode == "fail" ? "failed" : "completed")) {
+        require(!final_job.contains("preview") && !final_job.contains("preview_seq") &&
+                    final_job.at("preview_available") == false, "terminal preview metadata cleared");
+        break;
+      }
+      require(std::chrono::steady_clock::now() < deadline, "terminal preview job timeout");
+      std::this_thread::yield();
+    }
+    const auto stale = c.Get(path + "/preview");
+    require(stale && stale->status == 404 && weak_png.expired(), "terminal job retains no PNG");
+  }
   server.stop();
 }
 
@@ -3184,7 +3347,7 @@ void test_serve_audit_regressions() {
             cons_cv.wait(lk, [&] { return !hold_stage1; });
           }
         },
-        256);
+        256, nullptr, 8);
 
     std::vector<float> z1(std::size_t(cli::k_latent_rgb_channels) * 2 * 4 * 6, 0.1f);
     std::vector<float> z2(std::size_t(cli::k_latent_rgb_channels) * 2 * 8 * 12, 0.3f);

@@ -540,6 +540,24 @@ tela render \
 | `DELETE /v1/videos/{id}` | sync | Remove a completed, failed, or queued video job and delete its temporary MP4 |
 | `POST /render` *(deprecated)* | sync | Legacy shim disabled by default (`404`); pass `--allow-legacy-render` to re-enable (`Deprecation: true`) |
 
+**Motion previews.** To see motion within one sampling step, pass `"preview": "vae:fps=6", "preview_frames": 6`
+on a video job. The optional top-level `preview_frames` accepts a JSON integer from 1 to 8 or a decimal
+integer form field for multipart uploads. It is validated even when previews are off and never enables them.
+The same limit applies to each shot in a multi-shot job. There is no per-shot override. Remixes accept the
+field but default to one frame even if the parent requested a strip. This option is for the video HTTP API only.
+
+Omitting the field or setting it to 1 keeps the original single PNG. For 2–8, the preview endpoint returns
+one horizontal PNG. Poll the job for `preview.available` and a new `preview.revision`. Display a PNG only
+when its `X-Tela-Preview-Seq` matches that revision. The `preview` object includes the actual `frame_count`,
+per-frame `frame_width` and `frame_height`, `source` (`vae` or `linear`), `fps`, `step` (one-based) and
+`steps`. The existing `X-Tela-Preview-Step` header stays zero-based.
+
+The strip samples the full shot including both endpoints from decoded TAEH3 images or, on fallback,
+latent time positions. These are approximate positions in the final video. Linear previews report
+`fps: 0` (no playback rate). Short clips and the 64 MiB per-slot source copy limit may reduce the count.
+Each tile fits within 320 × 320 pixels. Busy or oversized updates can be skipped. Only the latest preview
+is available, while the job is running.
+
 ```bash
 tela serve \
   --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
