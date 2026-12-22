@@ -21,7 +21,8 @@ inline constexpr int k_serve_preview_max_edge = 512;
 
 class ServePreviewCapture {
  public:
-  explicit ServePreviewCapture(PreviewFn on_preview, int max_edge = k_serve_preview_max_edge);
+  explicit ServePreviewCapture(PreviewFn on_preview, int max_edge = k_serve_preview_max_edge,
+                               const tela_engine* engine = nullptr);
   ~ServePreviewCapture() noexcept;
   ServePreviewCapture(const ServePreviewCapture&) = delete;
   ServePreviewCapture& operator=(const ServePreviewCapture&) = delete;
@@ -45,6 +46,8 @@ class ServePreviewCapture {
     int target_w = 0;
     int target_h = 0;
     std::uint64_t seq = 0;
+    int frame_count = 1;
+    float fps = 0;
   };
 
   struct SlotBuf {
@@ -73,6 +76,7 @@ class ServePreviewCapture {
                           std::vector<std::uint8_t>& resized_rgb);
 
   PreviewFn on_preview_;
+  const tela_engine* engine_;
   int max_edge_ = k_serve_preview_max_edge;
   int device_ = -1;
   bool prepared_device_ = false;

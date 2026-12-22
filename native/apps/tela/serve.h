@@ -73,6 +73,9 @@ struct PreviewFrame {
   int width = 0;
   int height = 0;
   std::uint64_t seq = 0;
+  int frame_count = 1;
+  float fps = 0;
+  bool neural = false;
 };
 
 using PreviewFn = std::function<void(PreviewFrame)>;

@@ -23,8 +23,8 @@ ServePreviewCapture::SlotBuf::~SlotBuf() noexcept {
   }
 }
 
-ServePreviewCapture::ServePreviewCapture(PreviewFn on_preview, int max_edge)
-    : on_preview_(std::move(on_preview)), max_edge_(std::max(16, max_edge)) {
+ServePreviewCapture::ServePreviewCapture(PreviewFn on_preview, int max_edge, const tela_engine* engine)
+    : on_preview_(std::move(on_preview)), engine_(engine), max_edge_(std::max(16, max_edge)) {
   for (Slot& s : slots_) s.buf = std::make_shared<SlotBuf>();
   worker_ = std::thread([this] { worker_loop(); });
 }
@@ -48,7 +48,7 @@ void ServePreviewCapture::prepare_sample_buffers(const tela_progress_event& ev) 
   const int channels = ev.latent_channels;
   const std::size_t latent_floats =
       (channels == k_latent_rgb_channels && ev.video_h > 0 && ev.video_w > 0)
-          ? (std::size_t(channels) * std::size_t(ev.video_h) * std::size_t(ev.video_w))
+          ? (2 * std::size_t(channels) * std::size_t(ev.video_h) * std::size_t(ev.video_w))
           : 0;
   const std::size_t rgb_bytes =
       (ev.width > 0 && ev.height > 0) ? (std::size_t(ev.width) * std::size_t(ev.height) * 3) : 0;
@@ -160,7 +160,7 @@ void ServePreviewCapture::handle_frame_event(const tela_progress_event& ev) {
   if (!has_rgb && !has_latent) return;
 
   if (!ev.is_device && has_latent) {
-    const std::size_t need = std::size_t(channels) * std::size_t(ev.video_h) * std::size_t(ev.video_w);
+    const std::size_t need = 2 * std::size_t(channels) * std::size_t(ev.video_h) * std::size_t(ev.video_w);
     if (need > prepared_latent_floats_ || prepared_device_) prepare_sample_buffers(ev);
   }
 
@@ -186,47 +186,70 @@ void ServePreviewCapture::handle_frame_event(const tela_progress_event& ev) {
   FrameMeta meta{};
   if (has_rgb) {
     const std::size_t bytes = std::size_t(ev.decoded_w) * std::size_t(ev.decoded_h) * 3;
-    if (buf->rgb_buf.capacity() < bytes) buf->rgb_buf.reserve(bytes);
-    buf->rgb_buf.resize(bytes);
-    std::memcpy(buf->rgb_buf.data(), ev.decoded_rgb, bytes);
-    const auto [tw, th] = fit_preview_pixels(ev.decoded_w, ev.decoded_h, max_edge_);
+    const uint8_t* rgb = nullptr;
+    int n = 0, w = 0, h = 0;
+    float fps = 0;
+    if (!engine_ || tela_get_preview_frames(engine_, &rgb, &n, &w, &h, &fps) != 0 ||
+        !rgb || n < 1 || w != ev.decoded_w || h != ev.decoded_h) {
+      rgb = ev.decoded_rgb;
+      w = ev.decoded_w;
+      h = ev.decoded_h;
+      n = 1;
+      fps = 0;
+    }
+    // The engine owns RGB until the next step. Sample the full clip even when
+    // the staging memory or the browser's strip width limits the frame count.
+    const auto [tw, th] = fit_preview_pixels(w, h, std::min(max_edge_, 320));
+    if (tw <= 0 || th <= 0) return;
+    const int total = n;
+    n = std::min({total, 16384 / tw, int((128ull << 20) / bytes)});
+    if (n < 1) return;
+    buf->rgb_buf.resize(bytes * n);
+    for (int i = 0; i < n; ++i) {
+      const auto index = n == 1 ? std::size_t(total / 2) : std::size_t(i) * (total - 1) / (n - 1);
+      std::memcpy(buf->rgb_buf.data() + i * bytes, rgb + index * bytes, bytes);
+    }
+    fps *= static_cast<float>(n) / static_cast<float>(total);
     buf->dma_pending = false;
-    meta = FrameMeta{true, false, ev.step, ev.steps, 0, ev.decoded_w, ev.decoded_h, tw, th, seq};
+    meta = FrameMeta{true, false, ev.step, ev.steps, 0, ev.decoded_w, ev.decoded_h, tw, th, seq, n, fps};
   } else {
     const std::size_t hw = std::size_t(ev.video_h) * std::size_t(ev.video_w);
     const std::size_t frame_floats = std::size_t(channels) * hw;
-    const int mid_t = ev.video_t / 2;
+    const int n = std::min(2, ev.video_t);
     bool from_pinned = false;
     if (ev.is_device) {
-      if (!buf->pinned_latent || buf->pinned_floats < frame_floats || !buf->dma_done || !ev.cuda_stream) {
+      if (!buf->pinned_latent || buf->pinned_floats < n * frame_floats || !buf->dma_done || !ev.cuda_stream) {
         dropped_.fetch_add(1, std::memory_order_relaxed);
         return;
       }
       const std::size_t hw_bytes = hw * sizeof(float);
       auto* dst = reinterpret_cast<float*>(buf->pinned_latent->data());
       auto stream = static_cast<cudaStream_t>(ev.cuda_stream);
-      CUDA_CHECK(cudaMemcpy2DAsync(dst, hw_bytes, ev.denoised + std::size_t(mid_t) * hw,
+      for (int i = 0; i < n; ++i)
+        CUDA_CHECK(cudaMemcpy2DAsync(dst + i * frame_floats, hw_bytes, ev.denoised + std::size_t(i * (ev.video_t - 1)) * hw,
                                    std::size_t(ev.video_t) * hw_bytes, hw_bytes, std::size_t(channels),
                                    cudaMemcpyDeviceToHost, stream));
       buf->dma_done.record(stream);
       buf->dma_pending = true;
       from_pinned = true;
     } else {
-      if (buf->host_latent.size() < frame_floats) {
+      if (buf->host_latent.size() < n * frame_floats) {
         dropped_.fetch_add(1, std::memory_order_relaxed);
         return;
       }
       const std::size_t stride = std::size_t(ev.video_t) * hw;
-      for (int c = 0; c < channels; ++c) {
-        std::memcpy(buf->host_latent.data() + std::size_t(c) * hw,
-                    ev.denoised + std::size_t(c) * stride + std::size_t(mid_t) * hw, hw * sizeof(float));
+      for (int i = 0; i < n; ++i) {
+        for (int c = 0; c < channels; ++c) {
+          const auto* src = ev.denoised + std::size_t(c) * stride + std::size_t(i * (ev.video_t - 1)) * hw;
+          std::memcpy(buf->host_latent.data() + i * frame_floats + std::size_t(c) * hw, src, hw * sizeof(float));
+        }
       }
       buf->dma_pending = false;
     }
     const int ref_w = ev.width > 0 ? ev.width : ev.video_w;
     const int ref_h = ev.height > 0 ? ev.height : ev.video_h;
     const auto [tw, th] = fit_preview_pixels(ref_w, ref_h, max_edge_);
-    meta = FrameMeta{false, from_pinned, ev.step, ev.steps, channels, ev.video_w, ev.video_h, tw, th, seq};
+    meta = FrameMeta{false, from_pinned, ev.step, ev.steps, channels, ev.video_w, ev.video_h, tw, th, seq, n, 0};
   }
 
   {
@@ -246,8 +269,7 @@ void ServePreviewCapture::on_event(const tela_progress_event& ev) noexcept {
   try {
     switch (ev.stage) {
       case TELA_STAGE_SAMPLE_START: prepare_sample_buffers(ev); break;
-      case TELA_STAGE_STEP_X0:
-      case TELA_STAGE_DECODE_DONE: handle_frame_event(ev); break;
+      case TELA_STAGE_STEP_X0: handle_frame_event(ev); break;
       default: break;
     }
   } catch (...) {
@@ -263,32 +285,32 @@ void ServePreviewCapture::encode_and_publish(const SlotBuf& buf, const FrameMeta
   const int enc_w = m.target_w;
   const int enc_h = m.target_h;
 
-  if (m.is_rgb) {
-    if (m.src_w == m.target_w && m.src_h == m.target_h) {
-      src_rgb = buf.rgb_buf.data();
+  const int strip_w = enc_w * m.frame_count;
+  const auto row = std::size_t(enc_w) * 3;
+  const auto pixels = std::size_t(m.src_w) * m.src_h;
+  std::vector<uint8_t> strip(std::size_t(strip_w) * enc_h * 3);
+  for (int i = 0; i < m.frame_count; ++i) {
+    if (m.is_rgb) {
+      src_rgb = buf.rgb_buf.data() + i * pixels * 3;
     } else {
-      resized_rgb.resize(std::size_t(m.target_w) * std::size_t(m.target_h) * 3);
-      downsample_rgb_box(buf.rgb_buf.data(), m.src_w, m.src_h, resized_rgb.data(), m.target_w, m.target_h);
-      src_rgb = resized_rgb.data();
-    }
-  } else {
-    const float* z0 = (m.from_pinned && buf.pinned_latent)
-                          ? reinterpret_cast<const float*>(buf.pinned_latent->data())
-                          : buf.host_latent.data();
-    scratch_rgb.resize(std::size_t(m.src_w) * std::size_t(m.src_h) * 3);
-    if (!project_latent_rgb(z0, m.channels, m.src_h, m.src_w, scratch_rgb.data())) return;
-    if (m.src_w == m.target_w && m.src_h == m.target_h) {
+      const float* z = m.from_pinned ? reinterpret_cast<const float*>(buf.pinned_latent->data())
+                                     : buf.host_latent.data();
+      scratch_rgb.resize(pixels * 3);
+      if (!project_latent_rgb(z + i * pixels * m.channels, m.channels, m.src_h, m.src_w, scratch_rgb.data())) return;
       src_rgb = scratch_rgb.data();
-    } else {
-      resized_rgb.resize(std::size_t(m.target_w) * std::size_t(m.target_h) * 3);
-      resize_rgb(scratch_rgb.data(), m.src_w, m.src_h, resized_rgb.data(), m.target_w, m.target_h);
+    }
+    if (m.src_w != enc_w || m.src_h != enc_h) {
+      resized_rgb.resize(row * enc_h);
+      if (m.is_rgb) downsample_rgb_box(src_rgb, m.src_w, m.src_h, resized_rgb.data(), enc_w, enc_h);
+      else resize_rgb(src_rgb, m.src_w, m.src_h, resized_rgb.data(), enc_w, enc_h);
       src_rgb = resized_rgb.data();
     }
+    for (int y = 0; y < enc_h; ++y)
+      std::memcpy(strip.data() + (std::size_t(y) * m.frame_count + i) * row, src_rgb + y * row, row);
   }
-
-  const std::vector<std::uint8_t> png_vec = engine::encode_png(src_rgb, enc_w, enc_h);
+  const auto png_vec = engine::encode_png(strip.data(), strip_w, enc_h);
   auto png = std::make_shared<std::string>(reinterpret_cast<const char*>(png_vec.data()), png_vec.size());
-  on_preview_(PreviewFrame{std::move(png), m.step, m.steps, enc_w, enc_h, m.seq});
+  on_preview_(PreviewFrame{std::move(png), m.step, m.steps, enc_w, enc_h, m.seq, m.frame_count, m.fps, m.is_rgb});
 }
 
 void ServePreviewCapture::worker_loop() {

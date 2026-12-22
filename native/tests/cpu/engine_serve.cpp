@@ -3106,6 +3106,12 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
   require(st_live && st_live->status == 200 && nlohmann::json::parse(st_live->body)["preview_available"].get<bool>(),
           "GET /v1/videos/:id reports preview_available=true");
 
+  const auto live = nlohmann::json::parse(st_live->body);
+  const auto& preview = live.at("preview");
+  require(preview.at("revision") == live.at("preview_seq") && preview.at("available") == true &&
+              preview.at("step") == 3 && preview.at("steps") == 6 && preview.at("frame_count") == 1,
+          "strip metadata matches the active preview and reports one-based display steps");
+
   const auto p_live = c.Get("/v1/videos/" + vid_id + "/preview");
   require(p_live && p_live->status == 200, "GET /preview while in_progress returns 200");
   require(p_live->get_header_value("Content-Type") == "image/png" &&
@@ -3221,6 +3227,14 @@ void test_serve_audit_regressions() {
     cap.finish();
 
     require(frames.size() == 2, "both stage 1 and resized stage 2 frames published");
+    for (const auto& frame : frames) {
+      require(frame.frame_count == 2 && !frame.neural && frame.fps == 0, "linear preview includes both endpoints");
+      require(frame.png && frame.png->size() >= 24, "PNG includes IHDR dimensions");
+      const auto* ihdr = reinterpret_cast<const unsigned char*>(frame.png->data()) + 16;
+      require(ihdr[0] == 0 && ihdr[1] == 0 && 256 * ihdr[2] + ihdr[3] == 2 * frame.width &&
+                  ihdr[4] == 0 && ihdr[5] == 0 && 256 * ihdr[6] + ihdr[7] == frame.height,
+              "linear PNG is a two-frame horizontal strip");
+    }
     require(frames[0].width == 96 && frames[0].height == 64 && frames[1].width == 192 && frames[1].height == 128,
             "stage 2 frame rendered at enlarged target resolution");
   }

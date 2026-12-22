@@ -289,7 +289,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
                                             job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
                                             job.prompt_neg, job.cfg);
     std::unique_ptr<ServePreviewCapture> preview_capture;
-    if (preview_enabled) preview_capture = std::make_unique<ServePreviewCapture>(on_preview);
+    if (preview_enabled)
+      preview_capture = std::make_unique<ServePreviewCapture>(on_preview, k_serve_preview_max_edge, st.engine);
     ProgressRelay rctx{on_progress ? &on_progress : nullptr, st.engine, 0, preview_capture.get()};
     if (on_progress || preview_capture) tela_set_progress(st.engine, &ProgressRelay::callback, &rctx);
     struct Detach {
