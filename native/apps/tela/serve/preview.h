@@ -19,6 +19,11 @@ namespace tela::cli {
 
 inline constexpr int k_serve_preview_max_edge = 512;
 
+namespace serve_detail {
+int rgb_count(int requested, int available, int w, int h);
+int latent_count(const tela_progress_event& ev, int requested);
+}  // namespace serve_detail
+
 class ServePreviewCapture {
  public:
   explicit ServePreviewCapture(PreviewFn on_preview, int max_edge = k_serve_preview_max_edge,

@@ -24,6 +24,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <string>
@@ -2988,14 +2989,32 @@ void test_preview_sampling() {
   require(strip.png && strip.frame_count == 8 && strip.width == 320 && strip.fps == 6.f,
           "full strip respects per-frame edge and reports actual fps");
 
-  // A single source exceeds the staging budget before any resize. Reject the
-  // inconsistent dimensions before reading any pixels from the borrowed view.
-  view.width = ev.decoded_w = 8192;
-  view.height = ev.decoded_h = 8192;
-  require(!capture(ev, 8).png, "oversized RGB source skipped before staging");
-  ev.decoded_rgb = nullptr;
-  ev.video_w = ev.video_h = 8192;
-  require(!capture(ev, 8).png, "oversized latent source skipped before staging");
+  // Exercise sizing only. No borrowed image, latent pointer or allocation is needed.
+  for (bool neural : {false, true}) {
+    const int bytes = neural ? 3 : cli::k_latent_rgb_channels * int(sizeof(float));
+    const int pixels = (64 << 20) / bytes;
+    const auto count = [&](int requested, int available, int w, int h = 1) {
+      if (neural) return cli::serve_detail::rgb_count(requested, available, w, h);
+      tela_progress_event shape{};
+      shape.latent_channels = cli::k_latent_rgb_channels;
+      shape.video_t = available;
+      shape.video_w = w;
+      shape.video_h = h;
+      return cli::serve_detail::latent_count(shape, requested);
+    };
+    require(count(1, 1, pixels + 1) == 1 && count(1, 6, pixels + 1) == 1,
+            "single preview accepts a source larger than the strip budget");
+    for (int requested = 2; requested <= 8; ++requested) {
+      require(count(requested, 1, pixels) == 1 && count(requested, 1, pixels + 1) == 0,
+              "strip budget applies even with one available frame");
+      require(count(requested, 8, pixels / 2) == 2 && count(requested, 8, pixels / 2 + 1) == 0 &&
+                  count(requested, 8, pixels + 1) == 0,
+              "strip reduces to endpoints or skips when both cannot fit");
+    }
+    constexpr int large = std::numeric_limits<int>::max();
+    require(count(1, 1, 0) == 0 && count(1, 0, 1) == 0 && count(1, 8, large, large) == 0,
+            "single preview still rejects invalid dimensions and overflowing source sizes");
+  }
 }
 
 void test_serve_live_preview_lifecycle_and_backpressure() {

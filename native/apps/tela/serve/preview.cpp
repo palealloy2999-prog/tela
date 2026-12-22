@@ -7,13 +7,14 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 
 namespace tela::cli {
 namespace {
 
-// Per slot, before any staging allocation or transfer. A strip that cannot
+// Per strip slot, before any staging allocation or transfer. A strip that cannot
 // accommodate both endpoints is skipped rather than presented as motion.
 constexpr std::size_t k_max_source_bytes = 64u << 20;
 constexpr int k_strip_edge = 320;
@@ -22,7 +23,11 @@ constexpr int k_max_strip_pixels = 819200;
 static_assert(k_serve_preview_max_frames * k_strip_edge * k_strip_edge <= k_max_strip_pixels);
 
 int sample_count(int requested, int available, int w, int h, std::size_t pixel_bytes) {
-  if (available <= 0 || w <= 0 || h <= 0) return 0;
+  if (requested <= 0 || available <= 0 || w <= 0 || h <= 0) return 0;
+  // Check source offsets in both modes. Only strip requests have a staging budget,
+  // even when preallocating for one RGB frame or sampling a one-frame source.
+  if (std::size_t(w) > std::numeric_limits<std::size_t>::max() / h / pixel_bytes / available) return 0;
+  if (requested == 1) return 1;
   const auto pixels = std::size_t(w) * h;
   const int fit = int(k_max_source_bytes / pixel_bytes / pixels);
   const int wanted = std::min(requested, available);
@@ -34,12 +39,16 @@ std::size_t sample_index(int i, int n, int total) {
   return n == 1 ? std::size_t(total / 2) : std::size_t(i) * (total - 1) / (n - 1);
 }
 
-int latent_count(const tela_progress_event& ev, int requested) {
+}  // namespace
+
+int serve_detail::rgb_count(int requested, int available, int w, int h) {
+  return sample_count(requested, available, w, h, 3);
+}
+
+int serve_detail::latent_count(const tela_progress_event& ev, int requested) {
   if (ev.latent_channels != k_latent_rgb_channels) return 0;
   return sample_count(requested, ev.video_t, ev.video_w, ev.video_h, k_latent_rgb_channels * sizeof(float));
 }
-
-}  // namespace
 
 ServePreviewCapture::SlotBuf::~SlotBuf() noexcept {
   if (device >= 0) {
@@ -78,9 +87,11 @@ void ServePreviewCapture::finish() noexcept {
 }
 
 void ServePreviewCapture::prepare_sample_buffers(const tela_progress_event& ev) {
-  const auto n = latent_count(ev, preview_frames_);
+  const auto n = serve_detail::latent_count(ev, preview_frames_);
   const auto latent_floats = std::size_t(n) * k_latent_rgb_channels * ev.video_h * ev.video_w;
-  const auto rgb_bytes = sample_count(1, 1, ev.width, ev.height, 3) ? std::size_t(ev.width) * ev.height * 3 : 0;
+  const auto rgb_bytes = serve_detail::rgb_count(preview_frames_, 1, ev.width, ev.height)
+                             ? std::size_t(ev.width) * ev.height * 3
+                             : 0;
   const bool need_device = ev.cuda_stream != nullptr;
   const bool need_latent_grow = latent_floats > prepared_latent_floats_;
   const bool need_rgb_grow = rgb_bytes > prepared_rgb_bytes_;
@@ -185,7 +196,7 @@ int ServePreviewCapture::try_claim_write_slot_locked() noexcept {
 void ServePreviewCapture::handle_frame_event(const tela_progress_event& ev) {
   const bool has_rgb = (ev.decoded_rgb != nullptr && ev.decoded_w > 0 && ev.decoded_h > 0);
   const int channels = ev.latent_channels;
-  const int latent_frames = !has_rgb && ev.denoised ? latent_count(ev, preview_frames_) : 0;
+  const int latent_frames = !has_rgb && ev.denoised ? serve_detail::latent_count(ev, preview_frames_) : 0;
   if (!has_rgb && !latent_frames) return;
 
   if (!ev.is_device && latent_frames) {
@@ -227,7 +238,7 @@ void ServePreviewCapture::handle_frame_event(const tela_progress_event& ev) {
         fps = 0;
       }
     }
-    const int n = sample_count(preview_frames_, total, w, h, 3);
+    const int n = serve_detail::rgb_count(preview_frames_, total, w, h);
     if (!n) return;
     const auto [tw, th] = fit_preview_pixels(w, h, max_edge_);
     const auto bytes = std::size_t(w) * h * 3;
